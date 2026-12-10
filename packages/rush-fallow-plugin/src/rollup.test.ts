@@ -8,6 +8,7 @@ import {
   UNATTRIBUTED,
 } from './rollup.js';
 import type { FallowCheckSection, RushProject } from './types.js';
+import type { BuildRollupInput } from './rollup.js';
 
 const projects: RushProject[] = [
   { packageName: 'lib-b', projectFolder: 'projects/lib-b' },
@@ -212,8 +213,8 @@ describe('buildRollup (the fixture acceptance shape)', () => {
 
   it('accounts for both passes: reachability entries of a project pass are excluded, counted', () => {
     expect(rollup.monorepo.accounting).toEqual({
-      rootPass: { total: 4, mapped: 4, unsupported: 0, excluded: 0 },
-      projectPasses: { total: 2, mapped: 1, unsupported: 0, excluded: 1 },
+      rootPass: { total: 4, mapped: 4, unsupported: 0, excluded: 0, inherited: 0 },
+      projectPasses: { total: 2, mapped: 1, unsupported: 0, excluded: 1, inherited: 0 },
     });
   });
 
@@ -240,6 +241,7 @@ describe('buildRollup (the fixture acceptance shape)', () => {
       mapped: 0,
       unsupported: 2,
       excluded: 0,
+      inherited: 0,
     });
   });
 
@@ -361,6 +363,95 @@ describe('buildRollup (the fixture acceptance shape)', () => {
       mapped: 2,
       unsupported: 0,
       excluded: 3,
+      inherited: 0,
     });
+  });
+});
+
+describe('buildRollup with a base (introduced findings only)', () => {
+  const base = { ref: 'origin/main', mergeBase: 'b'.repeat(40) };
+  const flagged = (introduced: boolean, export_name: string) => ({
+    path: 'projects/lib-b/src/index.js',
+    export_name,
+    introduced,
+  });
+  // Entries are written loosely (with or without `introduced`) and cast at
+  // the boundary, as fallow's JSON arrives.
+  const input = (rootUnused: unknown[], webAppDeps: unknown[]): BuildRollupInput => ({
+    fallowVersion: '3.54.0',
+    gitSha: 'a'.repeat(40),
+    changedSince: null,
+    projectsFilter: null,
+    projects,
+    base,
+    rootPass: {
+      kind: 'audit',
+      check: {
+        ...emptyCheck(),
+        total_issues: rootUnused.length,
+        unused_exports: rootUnused as FallowCheckSection['unused_exports'],
+      },
+      dupes: null,
+      health: null,
+    },
+    projectPasses: new Map([
+      [
+        'web-app',
+        {
+          ...emptyCheck(),
+          total_issues: webAppDeps.length,
+          unused_dependencies: webAppDeps as FallowCheckSection['unused_dependencies'],
+        },
+      ],
+    ]),
+  });
+
+  it('reports introduced entries and counts the rest as inherited', () => {
+    const rollup = buildRollup(
+      input(
+        [flagged(true, 'planted'), flagged(false, 'deadHelper')],
+        [
+          {
+            package_name: 'mri',
+            path: 'package.json',
+            location: 'dependencies',
+            introduced: false,
+          },
+        ],
+      ),
+    );
+    expect(rollup.base).toEqual(base);
+    expect(rollup.projects.flatMap((p) => p.findings).map((f) => f.detail)).toEqual([
+      expect.stringContaining('planted'),
+    ]);
+    expect(rollup.monorepo.totalFindings).toBe(1);
+    expect(rollup.monorepo.accounting).toEqual({
+      rootPass: { total: 2, mapped: 1, unsupported: 0, excluded: 0, inherited: 1 },
+      projectPasses: { total: 1, mapped: 0, unsupported: 0, excluded: 0, inherited: 1 },
+    });
+  });
+
+  it('only inherited findings make a report with nothing in it', () => {
+    const rollup = buildRollup(input([flagged(false, 'deadHelper')], []));
+    expect(rollup.monorepo.totalFindings).toBe(0);
+    expect(rollup.monorepo.accounting.rootPass.inherited).toBe(1);
+  });
+
+  it('refuses an entry with no introduced flag rather than counting it as inherited', () => {
+    expect(() =>
+      buildRollup(input([{ path: 'projects/lib-b/src/index.js', export_name: 'x' }], [])),
+    ).toThrow(/root pass: a "unused_exports" entry has no "introduced" flag/);
+    expect(() =>
+      buildRollup(
+        input([], [{ package_name: 'mri', path: 'package.json', location: 'dependencies' }]),
+      ),
+    ).toThrow(/has no "introduced" flag/);
+  });
+
+  it('reads no introduced flags without a base', () => {
+    const rollup = buildRollup({ ...input([flagged(false, 'deadHelper')], []), base: null });
+    expect(rollup.base).toBeNull();
+    expect(rollup.monorepo.totalFindings).toBe(1);
+    expect(rollup.monorepo.accounting.rootPass.inherited).toBe(0);
   });
 });
